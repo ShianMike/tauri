@@ -18,8 +18,13 @@ use crate::{ResourceId, UnsafeSend};
 use serde::Serialize;
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{
+  Arc,
+  atomic::{AtomicU64, Ordering},
+};
 pub use tray_icon::TrayIconId;
+
+static NEXT_TRAY_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Describes the mouse button state.
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -451,6 +456,7 @@ impl<R: Runtime> TrayIconBuilder<R> {
 
     let icon = TrayIcon(Arc::new(TrayIconInner {
       id,
+      instance_id: NEXT_TRAY_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
       inner: ManuallyDrop::new(unsafe_tray.take()),
       app_handle: app_handle.clone(),
     }));
@@ -473,6 +479,7 @@ impl<R: Runtime> TrayIconBuilder<R> {
 
 struct TrayIconInner<R: Runtime> {
   id: TrayIconId,
+  instance_id: u64,
   // SAFETY: we only call `ManuallyDrop::take` in [`Self::drop`] to drop it on main thread
   inner: ManuallyDrop<tray_icon::TrayIcon>,
   app_handle: AppHandle<R>,
@@ -480,6 +487,12 @@ struct TrayIconInner<R: Runtime> {
 
 impl<R: Runtime> Drop for TrayIconInner<R> {
   fn drop(&mut self) {
+    self
+      .app_handle
+      .manager
+      .tray
+      .remove_event_listener(&self.id, self.instance_id);
+
     // SAFETY: `inner` is never used again after this
     let inner = unsafe { ManuallyDrop::take(&mut self.inner) };
     // SAFETY: inner was created on main thread and is being dropped on main thread
@@ -533,13 +546,11 @@ impl<R: Runtime> TrayIcon<R> {
     }
 
     if let Some(handler) = on_tray_icon_event {
-      app_handle
-        .manager
-        .tray
-        .event_listeners
-        .lock()
-        .unwrap()
-        .insert(self.0.id.clone(), handler);
+      app_handle.manager.tray.set_event_listener(
+        self.0.id.clone(),
+        self.0.instance_id,
+        Arc::from(handler),
+      );
     }
 
     let rid = app_handle.resources_table().add(self.clone());
@@ -586,15 +597,11 @@ impl<R: Runtime> TrayIcon<R> {
     &self,
     f: F,
   ) {
-    self
-      .0
-      .app_handle
-      .manager
-      .tray
-      .event_listeners
-      .lock()
-      .unwrap()
-      .insert(self.0.id.clone(), Box::new(f));
+    self.0.app_handle.manager.tray.set_event_listener(
+      self.0.id.clone(),
+      self.0.instance_id,
+      Arc::new(f),
+    );
   }
 
   /// Returns the id associated with this tray icon.
@@ -900,5 +907,98 @@ mod tests {
           }
       })
     );
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn drop_tray_icon_drops_event_listener() {
+    use std::sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    };
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+      fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    let app = crate::test::mock_app();
+
+    let builder_dropped = Arc::new(AtomicUsize::new(0));
+    {
+      let guard = DropCounter(builder_dropped.clone());
+      let tray = crate::tray::TrayIconBuilder::with_id("drop-builder")
+        .on_tray_icon_event(move |_tray, _event| {
+          let _keep = &guard;
+        })
+        .build(&app)
+        .unwrap();
+      drop(app.remove_tray_by_id("drop-builder"));
+      drop(tray);
+    }
+    assert_eq!(builder_dropped.load(Ordering::SeqCst), 1);
+
+    let method_dropped = Arc::new(AtomicUsize::new(0));
+    {
+      let guard = DropCounter(method_dropped.clone());
+      let tray = crate::tray::TrayIconBuilder::with_id("drop-method")
+        .build(&app)
+        .unwrap();
+      tray.on_tray_icon_event(move |_tray, _event| {
+        let _keep = &guard;
+      });
+      drop(app.remove_tray_by_id("drop-method"));
+      drop(tray);
+    }
+    assert_eq!(method_dropped.load(Ordering::SeqCst), 1);
+
+    // Replacing a tray with the same ID before dropping the old instance keeps the new listener.
+    let old_dropped = Arc::new(AtomicUsize::new(0));
+    let new_dropped = Arc::new(AtomicUsize::new(0));
+    let old_guard = DropCounter(old_dropped.clone());
+    let new_guard = DropCounter(new_dropped.clone());
+
+    let old_tray = crate::tray::TrayIconBuilder::with_id("reused-id")
+      .on_tray_icon_event(move |_tray, _event| {
+        let _keep = &old_guard;
+      })
+      .build(&app)
+      .unwrap();
+    drop(app.remove_tray_by_id("reused-id"));
+
+    let new_tray = crate::tray::TrayIconBuilder::with_id("reused-id")
+      .on_tray_icon_event(move |_tray, _event| {
+        let _keep = &new_guard;
+      })
+      .build(&app)
+      .unwrap();
+    assert_eq!(old_dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(new_dropped.load(Ordering::SeqCst), 0);
+
+    drop(old_tray);
+    assert!(
+      app
+        .handle()
+        .manager
+        .tray
+        .get_event_listener(&super::TrayIconId::new("reused-id"))
+        .is_some()
+    );
+    assert_eq!(new_dropped.load(Ordering::SeqCst), 0);
+
+    drop(app.remove_tray_by_id("reused-id"));
+    drop(new_tray);
+    assert!(
+      app
+        .handle()
+        .manager
+        .tray
+        .get_event_listener(&super::TrayIconId::new("reused-id"))
+        .is_none()
+    );
+    assert_eq!(new_dropped.load(Ordering::SeqCst), 1);
   }
 }
