@@ -522,6 +522,44 @@ mod tests {
     ));
   }
 
+  #[cfg(unix)]
+  #[test]
+  fn resource_paths_iter_include_symlink_dirs_keeps_glob_descendants_and_watch_paths() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("real")).unwrap();
+    fs::write(root.join("real/file"), b"payload").unwrap();
+    symlink("real", root.join("alias")).unwrap();
+    let patterns = [root.join("**/*").to_str().unwrap().to_owned()];
+
+    for include_symlink_dirs in [false, true] {
+      let iter = ResourcePaths::new(&patterns, false).iter();
+      let mut iter = if include_symlink_dirs {
+        iter.include_symlink_dirs()
+      } else {
+        iter
+      };
+      let mut entries = iter.by_ref().collect::<crate::Result<Vec<_>>>().unwrap();
+      entries.sort_by(|left, right| left.path().cmp(right.path()));
+      let mut expected_paths = vec![root.join("alias/file"), root.join("real/file")];
+      if include_symlink_dirs {
+        expected_paths.insert(0, root.join("alias"));
+      }
+      let expected = expected_paths
+        .into_iter()
+        .map(|path| Resource {
+          target: resource_relpath(&path),
+          path,
+        })
+        .collect::<Vec<_>>();
+
+      assert_eq!(entries, expected);
+      assert_eq!(iter.rerun_if_changed(), [root.to_path_buf()]);
+    }
+  }
+
   #[test]
   #[serial_test::serial(resources)]
   fn resource_paths_iter_slice_allow_walk() {

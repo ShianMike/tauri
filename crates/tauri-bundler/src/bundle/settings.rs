@@ -1830,4 +1830,119 @@ mod tests {
     assert!(!output.join("renamed").is_symlink());
     assert_eq!(fs::read(output.join("renamed")).unwrap(), b"app");
   }
+
+  #[test]
+  fn copy_resources_replaces_a_staged_link_when_the_source_becomes_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("resources");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("original"), b"original").unwrap();
+    symlink("original", source.join("alias")).unwrap();
+
+    let output = root.join("out");
+    let settings = settings(
+      &output,
+      BundleSettings {
+        resources: Some(vec![source.to_str().unwrap().to_owned()]),
+        ..Default::default()
+      },
+    );
+    let staged = output.join(resource_relpath(&source));
+    settings.copy_resources(&output).unwrap();
+    assert_eq!(
+      fs::read_link(staged.join("alias")).unwrap(),
+      Path::new("original")
+    );
+
+    fs::remove_file(source.join("alias")).unwrap();
+    fs::write(source.join("alias"), b"replacement").unwrap();
+    settings.copy_resources(&output).unwrap();
+
+    assert!(
+      fs::symlink_metadata(staged.join("alias"))
+        .unwrap()
+        .is_file()
+    );
+    assert_eq!(fs::read(staged.join("alias")).unwrap(), b"replacement");
+    assert_eq!(fs::read(staged.join("original")).unwrap(), b"original");
+  }
+
+  #[test]
+  fn copy_resources_refreshes_an_existing_fallback_before_linking_to_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("resources");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("data"), b"old").unwrap();
+    symlink("data", source.join("fallback")).unwrap();
+    symlink("fallback", source.join("alias")).unwrap();
+
+    let output = root.join("out");
+    let settings = settings(
+      &output,
+      BundleSettings {
+        // Select the dependent first and leave the final target unbundled.
+        resources: Some(
+          ["alias", "fallback"]
+            .map(|name| source.join(name).to_str().unwrap().to_owned())
+            .to_vec(),
+        ),
+        ..Default::default()
+      },
+    );
+    let staged = output.join(resource_relpath(&source));
+    settings.copy_resources(&output).unwrap();
+    assert_eq!(fs::read(staged.join("fallback")).unwrap(), b"old");
+
+    fs::write(source.join("data"), b"new").unwrap();
+    settings.copy_resources(&output).unwrap();
+
+    assert_eq!(
+      fs::read_link(staged.join("alias")).unwrap(),
+      Path::new("fallback")
+    );
+    assert!(
+      fs::symlink_metadata(staged.join("fallback"))
+        .unwrap()
+        .is_file()
+    );
+    assert_eq!(fs::read(staged.join("alias")).unwrap(), b"new");
+    assert!(!staged.join("data").exists());
+  }
+
+  #[test]
+  fn copy_resources_skips_a_directory_link_whose_target_is_not_selected() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("resources");
+    fs::create_dir_all(source.join("real")).unwrap();
+    fs::write(source.join("real/data"), b"unselected").unwrap();
+    symlink("real", source.join("alias")).unwrap();
+    fs::write(source.join("selected"), b"selected").unwrap();
+
+    let output = root.join("out");
+    let settings = settings(
+      &output,
+      BundleSettings {
+        resources: Some(
+          ["ali*", "selected"]
+            .map(|name| source.join(name).to_str().unwrap().to_owned())
+            .to_vec(),
+        ),
+        ..Default::default()
+      },
+    );
+    settings.copy_resources(&output).unwrap();
+
+    let staged = output.join(resource_relpath(&source));
+    assert_eq!(fs::read(staged.join("selected")).unwrap(), b"selected");
+    for name in ["alias", "real"] {
+      // Unlike exists(), symlink_metadata also detects a dangling link.
+      assert_eq!(
+        fs::symlink_metadata(staged.join(name)).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+      );
+    }
+  }
 }
