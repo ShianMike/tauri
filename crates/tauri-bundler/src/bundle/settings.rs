@@ -1527,7 +1527,7 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
   use tauri_utils::resources::resource_relpath;
 
   let cwd = std::env::current_dir()?.canonicalize()?;
-  let bundled_target = |source: &Path| {
+  let unaliased_target = |source: &Path| {
     let target = source.canonicalize().ok()?;
     if source.is_absolute() {
       Some(resource_relpath(&target))
@@ -1550,6 +1550,21 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
     entries.push((resource, link));
   }
 
+  // Revalidate old links against this copy's selection. Unlink them before
+  // staging, so neither file copies nor pending links use a stale target.
+  if let Ok(output) = path.canonicalize() {
+    for (resource, link) in &entries {
+      let dest = output.join(resource.target());
+      if (link.is_some() || !resource.path().is_dir())
+        && dest.is_symlink()
+        && let Some(parent) = dest.parent()
+        && parent.canonicalize().ok().as_deref() == Some(parent)
+      {
+        fs::remove_file(dest)?;
+      }
+    }
+  }
+
   // Globs can select files twice: at their real paths and through a directory
   // alias. Only defer the alias copy when the real path is also selected.
   let mut real_files = HashSet::new();
@@ -1557,12 +1572,33 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
     for (resource, link) in &entries {
       if link.is_none()
         && resource.path().is_file()
-        && bundled_target(resource.path()).as_deref() == Some(resource.target())
+        && unaliased_target(resource.path()).as_deref() == Some(resource.target())
       {
         real_files.insert(resource.target().to_owned());
       }
     }
   }
+
+  // Index the source identities at the paths we actually materialize, including
+  // implicit directories created for selected resources.
+  let has_links = entries.iter().any(|(_, link)| link.is_some());
+  let mut staged_sources = HashMap::new();
+  let mut record_staged = |source: &Path, target: &Path| {
+    if has_links {
+      for (source, target) in source.ancestors().zip(target.ancestors()) {
+        let source = if source.as_os_str().is_empty() {
+          Path::new(".")
+        } else {
+          source
+        };
+        if let Some(previous) = staged_sources.insert(target.to_owned(), source.to_owned())
+          && previous == source
+        {
+          break;
+        }
+      }
+    }
+  };
 
   let mut pending = Vec::new();
   let mut deferred = Vec::new();
@@ -1572,8 +1608,13 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
     if let Some(link) = link {
       if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
+        if let (Some(source_parent), Some(target_parent)) =
+          (source.parent(), resource.target().parent())
+        {
+          record_staged(source_parent, target_parent);
+        }
       }
-      let expected = bundled_target(source);
+      let expected = source.canonicalize().ok();
       pending.push((resource, link, expected));
     } else if source.is_file()
       && resource
@@ -1581,12 +1622,13 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
         .ancestors()
         .skip(1)
         .any(|p| directory_links.contains(p))
-      && let Some(expected) = bundled_target(source)
+      && let Some(expected) = unaliased_target(source)
       && real_files.contains(&expected)
     {
       deferred.push((resource, expected));
     } else if !source.is_dir() {
       fs_utils::copy_file(source, &dest)?;
+      record_staged(source, resource.target());
     }
   }
 
@@ -1611,7 +1653,14 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
             let next = dir.join(component.as_os_str()).canonicalize().ok()?;
             next.starts_with(&output).then_some(next)
           })
-          == Some(output.join(expected))
+          .and_then(|target| {
+            staged_sources
+              .get(target.strip_prefix(&output).ok()?)?
+              .canonicalize()
+              .ok()
+          })
+          .as_ref()
+          == Some(expected)
         && dest
           .symlink_metadata()
           .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)

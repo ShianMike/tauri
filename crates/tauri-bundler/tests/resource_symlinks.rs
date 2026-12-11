@@ -189,3 +189,75 @@ fn preserved_directory_link_keeps_explicitly_selected_nested_file() {
   assert_eq!(fs::read(out.join("alias/inner/file")).unwrap(), b"payload");
   assert_eq!(fs::read(out.join("nested/file")).unwrap(), b"payload");
 }
+
+#[test]
+fn link_to_target_selected_through_directory_alias_is_preserved() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path().canonicalize().unwrap();
+  let resources = root.join("resources");
+  fs::create_dir_all(resources.join("real")).unwrap();
+  fs::write(resources.join("real/file"), b"payload").unwrap();
+  symlink("real", resources.join("alias")).unwrap();
+  symlink("alias/file", resources.join("link")).unwrap();
+
+  stage(
+    &root,
+    ["alias/file", "link"]
+      .map(|entry| resources.join(entry).to_string_lossy().into_owned())
+      .to_vec(),
+  );
+
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  assert_eq!(
+    fs::read_link(out.join("link")).unwrap(),
+    Path::new("alias/file")
+  );
+  assert_eq!(fs::read(out.join("link")).unwrap(), b"payload");
+  assert!(!out.join("real").exists());
+}
+
+#[test]
+fn restaging_updates_a_link_without_overwriting_its_old_target() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path().canonicalize().unwrap();
+  let resources = root.join("resources");
+  fs::create_dir_all(&resources).unwrap();
+  for (name, bytes) in [
+    ("first", b"first"),
+    ("second", b"other"),
+    ("unselected", b"third"),
+  ] {
+    fs::write(resources.join(name), bytes).unwrap();
+  }
+  let source_link = resources.join("link");
+  symlink("first", &source_link).unwrap();
+  let patterns = || {
+    ["first", "second", "link"]
+      .map(|entry| resources.join(entry).to_string_lossy().into_owned())
+      .to_vec()
+  };
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  stage(&root, patterns());
+  assert_eq!(fs::read_link(out.join("link")).unwrap(), Path::new("first"));
+
+  fs::remove_file(&source_link).unwrap();
+  symlink("second", &source_link).unwrap();
+  stage(&root, patterns());
+  assert_eq!(
+    fs::read_link(out.join("link")).unwrap(),
+    Path::new("second")
+  );
+
+  fs::remove_file(&source_link).unwrap();
+  symlink("unselected", &source_link).unwrap();
+  stage(&root, patterns());
+  assert!(!out.join("link").is_symlink());
+  assert_eq!(fs::read(out.join("link")).unwrap(), b"third");
+  assert_eq!(fs::read(out.join("first")).unwrap(), b"first");
+  assert_eq!(fs::read(out.join("second")).unwrap(), b"other");
+  assert!(!out.join("unselected").exists());
+}
