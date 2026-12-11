@@ -96,6 +96,7 @@ impl<'a> ResourcePaths<'a> {
       iter: ResourcePathsIter {
         pattern_iter: PatternIter::Slice(patterns.iter()),
         allow_walk,
+        include_symlink_dirs: false,
         current_dest: None,
         current_iter: None,
         rerun_if_changed: Vec::new(),
@@ -109,6 +110,7 @@ impl<'a> ResourcePaths<'a> {
       iter: ResourcePathsIter {
         pattern_iter: PatternIter::Map(patterns.iter()),
         allow_walk,
+        include_symlink_dirs: false,
         current_dest: None,
         current_iter: None,
         rerun_if_changed: Vec::new(),
@@ -130,6 +132,7 @@ pub struct ResourcePathsIter<'a> {
   pattern_iter: PatternIter<'a>,
   /// whether the resource paths allows directories or not.
   allow_walk: bool,
+  include_symlink_dirs: bool,
 
   /// The value of map when [`Self::pattern_iter`] is a [`PatternIter::Map`],
   /// used for determining [`Resource::target`]
@@ -173,6 +176,14 @@ impl Iterator for ResourcePathsInnerIter {
 }
 
 impl ResourcePathsIter<'_> {
+  /// Includes directory symlinks as entries instead of treating them as directories.
+  /// This does not change which directories are traversed by a resource pattern.
+  #[must_use]
+  pub fn include_symlink_dirs(mut self) -> Self {
+    self.include_symlink_dirs = true;
+    self
+  }
+
   /// Paths that were walked or globbed while iterating.
   ///
   /// A build script should emit a `cargo:rerun-if-changed` for each of these
@@ -191,7 +202,7 @@ impl ResourcePathsIter<'_> {
     Some(match entry {
       Ok(entry) => {
         // Skip directories
-        if entry.is_dir() {
+        if entry.is_dir() && !(self.include_symlink_dirs && entry.is_symlink()) {
           self.next_current_iter()?
         } else {
           self.resource_from_path(normalize(&entry))

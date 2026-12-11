@@ -1359,6 +1359,11 @@ impl Settings {
 
   /// Copies resources to a path.
   pub fn copy_resources(&self, path: &Path) -> crate::Result<()> {
+    #[cfg(unix)]
+    if self.target_platform == TargetPlatform::MacOS && self.bundle_settings.resources_map.is_none()
+    {
+      return copy_resources_with_symlinks(self.resource_files(), path);
+    }
     for resource in self.resource_files().iter() {
       let resource = resource?;
       let dest = path.join(resource.target());
@@ -1511,5 +1516,176 @@ impl Settings {
   /// Set whether to patch the main binary with bundle type information.
   pub fn set_binary_patching(&mut self, binary_patching: bool) {
     self.binary_patching = binary_patching;
+  }
+}
+
+// The macOS application bundle preserves relative links only when their original
+// targets are also present at the same relative location in the staged tree.
+#[cfg(unix)]
+fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> crate::Result<()> {
+  use std::{fs, os::unix::fs::symlink, path::Component};
+  use tauri_utils::resources::resource_relpath;
+
+  let mut pending = Vec::new();
+  for resource in resources.iter().include_symlink_dirs() {
+    let resource = resource?;
+    let source = resource.path();
+    if let Ok(link) = fs::read_link(source)
+      && !link.is_absolute()
+      && !source.components().any(|c| c == Component::ParentDir)
+    {
+      if source.is_file()
+        && let Some(parent) = path.join(resource.target()).parent()
+      {
+        fs::create_dir_all(parent)?;
+      }
+      pending.push((resource, link));
+    } else if !source.is_dir() {
+      fs_utils::copy_file(source, &path.join(resource.target()))?;
+    }
+  }
+
+  if pending.is_empty() {
+    return Ok(());
+  }
+  let cwd = std::env::current_dir()?.canonicalize()?;
+  fs::create_dir_all(path)?;
+  let output = path.canonicalize()?;
+
+  // A link may point through another link that has not been staged yet.
+  loop {
+    let mut remaining = Vec::new();
+    let mut staged = false;
+    for (resource, link) in pending {
+      let source = resource.path();
+      let dest = output.join(resource.target());
+      let parent = dest.parent().expect("resource destination has a parent");
+      let expected = source.canonicalize().ok().and_then(|target| {
+        if source.is_absolute() {
+          Some(resource_relpath(&target))
+        } else {
+          Some(resource_relpath(target.strip_prefix(&cwd).ok()?))
+        }
+      });
+      if let Some(expected) = expected
+        && parent.canonicalize().ok().as_deref() == Some(parent)
+        && link
+          .components()
+          .try_fold(parent.to_path_buf(), |dir, component| {
+            let next = dir.join(component.as_os_str()).canonicalize().ok()?;
+            next.starts_with(&output).then_some(next)
+          })
+          == Some(output.join(expected))
+        && dest
+          .symlink_metadata()
+          .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+      {
+        symlink(link, dest)?;
+        staged = true;
+      } else {
+        remaining.push((resource, link));
+      }
+    }
+
+    if !staged {
+      for (resource, _) in remaining {
+        let dest = output.join(resource.target());
+        if resource.path().is_file() && !dest.is_symlink() {
+          fs_utils::copy_file(resource.path(), &dest)?;
+        }
+      }
+      return Ok(());
+    }
+    pending = remaining;
+  }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+  use super::*;
+  use std::{fs, os::unix::fs::symlink};
+  use tauri_utils::resources::resource_relpath;
+
+  fn settings(output: &Path, bundle: BundleSettings) -> Settings {
+    SettingsBuilder::new()
+      .target("aarch64-apple-darwin".into())
+      .project_out_directory(output)
+      .package_settings(PackageSettings {
+        product_name: "fixture".into(),
+        version: "0.1.0".into(),
+        description: String::new(),
+        homepage: None,
+        authors: None,
+        default_run: None,
+      })
+      .bundle_settings(bundle)
+      .build()
+      .unwrap()
+  }
+
+  #[test]
+  fn copy_resources_preserves_relative_framework_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("framework");
+    fs::create_dir_all(source.join("Versions/A")).unwrap();
+    fs::write(source.join("Versions/A/binary"), b"app").unwrap();
+    symlink("A", source.join("Versions/Current")).unwrap();
+    symlink("Versions/Current/binary", source.join("binary")).unwrap();
+    fs::create_dir(source.join("bin")).unwrap();
+    symlink("../binary", source.join("bin/tool")).unwrap();
+
+    // The target of this link is not selected by the resource pattern.
+    fs::write(root.join("notes.txt"), b"notes").unwrap();
+    symlink("../notes.txt", source.join("notes")).unwrap();
+
+    let output = root.join("out");
+    let settings = settings(
+      &output,
+      BundleSettings {
+        resources: Some(vec![source.to_string_lossy().into_owned()]),
+        ..Default::default()
+      },
+    );
+
+    settings.copy_resources(&output).unwrap();
+    let bundled = output.join(resource_relpath(&source));
+    assert_eq!(
+      fs::read_link(bundled.join("Versions/Current")).unwrap(),
+      Path::new("A")
+    );
+    assert_eq!(
+      fs::read_link(bundled.join("binary")).unwrap(),
+      Path::new("Versions/Current/binary")
+    );
+    assert_eq!(
+      fs::read_link(bundled.join("bin/tool")).unwrap(),
+      Path::new("../binary")
+    );
+    assert_eq!(fs::read(bundled.join("bin/tool")).unwrap(), b"app");
+    assert!(!bundled.join("notes").is_symlink());
+    assert_eq!(fs::read(bundled.join("notes")).unwrap(), b"notes");
+  }
+
+  #[test]
+  fn copy_resources_keeps_existing_behavior_for_remapped_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::write(root.join("original"), b"app").unwrap();
+    symlink("original", root.join("alias")).unwrap();
+    let output = root.join("out");
+    let settings = settings(
+      &output,
+      BundleSettings {
+        resources_map: Some(HashMap::from([(
+          root.join("alias").to_string_lossy().into_owned(),
+          "renamed".into(),
+        )])),
+        ..Default::default()
+      },
+    );
+    settings.copy_resources(&output).unwrap();
+    assert!(!output.join("renamed").is_symlink());
+    assert_eq!(fs::read(output.join("renamed")).unwrap(), b"app");
   }
 }
