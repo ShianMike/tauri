@@ -305,3 +305,42 @@ fn restaging_does_not_preserve_a_link_to_a_previously_selected_target() {
   assert_eq!(fs::read(out.join("alias")).unwrap(), b"new payload");
   assert_eq!(fs::read(out.join("file")).unwrap(), b"old payload");
 }
+
+#[test]
+fn file_link_chain_preserves_links_to_selected_fallbacks() {
+  for select_data in [false, true] {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let resources = root.join("resources");
+    fs::create_dir(&resources).unwrap();
+    fs::write(resources.join("data"), b"payload").unwrap();
+    symlink("data", resources.join("first")).unwrap();
+    symlink("first", resources.join("second")).unwrap();
+
+    let mut selected = vec!["second", "first"];
+    if select_data {
+      selected.push("data");
+    }
+    stage(
+      &root,
+      selected
+        .into_iter()
+        .map(|entry| resources.join(entry).to_string_lossy().into_owned())
+        .collect(),
+    );
+
+    let out = root
+      .join("app/Contents/Resources")
+      .join(tauri_utils::resources::resource_relpath(&resources));
+    let first = out.join("first");
+    if select_data {
+      assert_eq!(fs::read_link(&first).unwrap(), Path::new("data"));
+    } else {
+      assert!(fs::symlink_metadata(&first).unwrap().is_file());
+      assert!(!out.join("data").exists());
+    }
+    let second = out.join("second");
+    assert_eq!(fs::read_link(&second).unwrap(), Path::new("first"));
+    assert_eq!(fs::read(second).unwrap(), b"payload");
+  }
+}

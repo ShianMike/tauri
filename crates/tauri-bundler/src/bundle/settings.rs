@@ -1639,20 +1639,31 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
   let mut preserved_directories = HashSet::new();
 
   // A link may point through another link that has not been staged yet.
-  loop {
+  while !pending.is_empty() {
     let mut remaining = Vec::new();
     let mut staged = false;
     for (resource, link, expected) in pending {
       let dest = output.join(resource.target());
       let parent = dest.parent().expect("resource destination has a parent");
-      if let Some(ref expected) = expected
-        && parent.canonicalize().ok().as_deref() == Some(parent)
-        && link
+      let target = if parent.canonicalize().ok().as_deref() == Some(parent) {
+        link
           .components()
           .try_fold(parent.to_path_buf(), |dir, component| {
-            let next = dir.join(component.as_os_str()).canonicalize().ok()?;
-            next.starts_with(&output).then_some(next)
+            let next = dir.join(component.as_os_str());
+            let resolved = next.canonicalize().map_err(|_| next)?;
+            if resolved.starts_with(&output) {
+              Ok(resolved)
+            } else {
+              Err(resolved)
+            }
           })
+      } else {
+        Err(parent.to_owned())
+      };
+      if let Some(ref expected) = expected
+        && target
+          .as_ref()
+          .ok()
           .and_then(|target| {
             staged_sources
               .get(target.strip_prefix(&output).ok()?)?
@@ -1671,20 +1682,46 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
         }
         staged = true;
       } else {
-        remaining.push((resource, link, expected));
+        let dependency = target.unwrap_or_else(|unresolved| unresolved);
+        remaining.push(((resource, link, expected), dependency));
       }
     }
 
     if !staged {
-      for (resource, _, _) in remaining {
-        let dest = output.join(resource.target());
-        if resource.path().is_file() && !dest.is_symlink() {
-          fs_utils::copy_file(resource.path(), &dest)?;
-        }
+      // Copy the file links that cannot be preserved, then retry links that
+      // point at those destinations (even if an old file already exists there).
+      let copy_targets: HashSet<_> = remaining
+        .iter()
+        .filter_map(|((resource, _, _), _)| {
+          let dest = output.join(resource.target());
+          (resource.path().is_file() && !dest.is_symlink()).then_some(dest)
+        })
+        .collect();
+      if copy_targets.is_empty() {
+        break;
       }
-      break;
+      let can_copy = |resource_target: &Path, dependency: &Path| {
+        copy_targets.contains(&output.join(resource_target)) && !copy_targets.contains(dependency)
+      };
+      // Conflicting destinations can make every candidate appear blocked.
+      // Keep copying files in that case so the existing fallback still works.
+      let copy_all = !remaining
+        .iter()
+        .any(|((resource, _, _), dependency)| can_copy(resource.target(), dependency));
+      for ((resource, _, _), _) in remaining.extract_if(.., |((resource, _, _), dependency)| {
+        resource.path().is_file()
+          && if copy_all {
+            copy_targets.contains(&output.join(resource.target()))
+          } else {
+            can_copy(resource.target(), dependency)
+          }
+      }) {
+        let dest = output.join(resource.target());
+        fs_utils::copy_file(resource.path(), &dest)?;
+        staged_sources.insert(resource.target().to_owned(), resource.path().to_owned());
+      }
     }
-    pending = remaining;
+    pending = remaining.into_iter().map(|(entry, _)| entry).collect();
   }
 
   // A preserved directory link may still lead to a missing nested entry.
