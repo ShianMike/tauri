@@ -261,3 +261,47 @@ fn restaging_updates_a_link_without_overwriting_its_old_target() {
   assert_eq!(fs::read(out.join("second")).unwrap(), b"other");
   assert!(!out.join("unselected").exists());
 }
+
+#[test]
+fn absolute_file_link_is_copied_even_when_its_target_is_selected() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path().canonicalize().unwrap();
+  let resources = root.join("resources");
+  fs::create_dir(&resources).unwrap();
+  fs::write(resources.join("file"), b"payload").unwrap();
+  symlink(resources.join("file"), resources.join("alias")).unwrap();
+
+  with_glob(&root);
+
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  assert!(!out.join("alias").is_symlink());
+  assert_eq!(fs::read(out.join("alias")).unwrap(), b"payload");
+  assert_eq!(fs::read(out.join("file")).unwrap(), b"payload");
+}
+
+#[test]
+fn restaging_does_not_preserve_a_link_to_a_previously_selected_target() {
+  let tmp = tempfile::tempdir().unwrap();
+  let root = tmp.path().canonicalize().unwrap();
+  let resources = root.join("resources");
+  fs::create_dir(&resources).unwrap();
+  let source = resources.join("file");
+  let alias = resources.join("alias");
+  fs::write(&source, b"old payload").unwrap();
+  symlink("file", &alias).unwrap();
+  with_glob(&root);
+
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  assert_eq!(fs::read_link(out.join("alias")).unwrap(), Path::new("file"));
+
+  fs::write(&source, b"new payload").unwrap();
+  stage(&root, vec![alias.to_str().unwrap().to_owned()]);
+
+  assert!(!out.join("alias").is_symlink());
+  assert_eq!(fs::read(out.join("alias")).unwrap(), b"new payload");
+  assert_eq!(fs::read(out.join("file")).unwrap(), b"old payload");
+}

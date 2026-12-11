@@ -425,6 +425,103 @@ mod tests {
       .collect()
   }
 
+  #[cfg(unix)]
+  #[test]
+  fn resource_paths_iter_include_symlink_dirs_in_walk() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("real")).unwrap();
+    fs::create_dir(root.join("empty")).unwrap();
+    fs::write(root.join("real/file"), b"payload").unwrap();
+    symlink("real", root.join("alias")).unwrap();
+    symlink("real/file", root.join("file-link")).unwrap();
+
+    let patterns = [root.to_str().unwrap().to_owned()];
+    let collect = |iter: ResourcePathsIter<'_>| {
+      let mut entries = iter.collect::<crate::Result<Vec<_>>>().unwrap();
+      entries.sort_by(|left, right| left.path().cmp(right.path()));
+      entries
+    };
+    let expected = |entries: &[&str]| {
+      entries
+        .iter()
+        .map(|entry| {
+          let path = root.join(entry);
+          Resource {
+            target: resource_relpath(&path),
+            path,
+          }
+        })
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+      collect(ResourcePaths::new(&patterns, true).iter()),
+      expected(&["file-link", "real/file"])
+    );
+    assert_eq!(
+      collect(
+        ResourcePaths::new(&patterns, true)
+          .iter()
+          .include_symlink_dirs()
+      ),
+      expected(&["alias", "file-link", "real/file"])
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn resource_paths_iter_include_symlink_dirs_in_glob_map() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("real")).unwrap();
+    symlink("real", root.join("alias")).unwrap();
+    let pattern = root.join("ali*").to_str().unwrap().to_owned();
+    let patterns = HashMap::from([(pattern.clone(), "resources".into())]);
+
+    assert!(matches!(
+      ResourcePaths::from_map(&patterns, false).iter().next(),
+      Some(Err(crate::Error::GlobPathNotFound(path))) if path == pattern
+    ));
+    let entries = ResourcePaths::from_map(&patterns, false)
+      .iter()
+      .include_symlink_dirs()
+      .collect::<crate::Result<Vec<_>>>()
+      .unwrap();
+    assert_eq!(
+      entries,
+      [Resource {
+        path: root.join("alias"),
+        target: PathBuf::from("resources/alias"),
+      }]
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn resource_paths_iter_include_symlink_dirs_respects_walk_permission() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("real")).unwrap();
+    let alias = root.join("alias");
+    symlink("real", &alias).unwrap();
+    let patterns = [alias.to_str().unwrap().to_owned()];
+
+    assert!(matches!(
+      ResourcePaths::new(&patterns, false)
+        .iter()
+        .include_symlink_dirs()
+        .next(),
+      Some(Err(crate::Error::NotAllowedToWalkDir(path))) if path == alias
+    ));
+  }
+
   #[test]
   #[serial_test::serial(resources)]
   fn resource_paths_iter_slice_allow_walk() {
