@@ -1,0 +1,153 @@
+#![cfg(unix)]
+
+use std::{fs, os::unix::fs::symlink, path::Path};
+use tauri_bundler::{BundleSettings, PackageSettings, SettingsBuilder};
+
+fn with_glob(root: &Path) {
+  stage(root, vec![format!("{}/resources/**/*", root.display())]);
+}
+
+fn stage(root: &Path, resources: Vec<String>) {
+  let output = root.join("app/Contents/Resources");
+  let settings = SettingsBuilder::new()
+    .target("aarch64-apple-darwin".into())
+    .project_out_directory(&output)
+    .package_settings(PackageSettings {
+      product_name: "fixture".into(),
+      version: "0.1.0".into(),
+      description: String::new(),
+      homepage: None,
+      authors: None,
+      default_run: None,
+    })
+    .bundle_settings(BundleSettings {
+      resources: Some(resources),
+      ..Default::default()
+    })
+    .build()
+    .unwrap();
+  settings.copy_resources(&output).unwrap();
+}
+
+#[test]
+fn reporter_relative_file_link() {
+  let tmp = tempfile::tempdir_in(".").unwrap();
+  let root = tmp.path();
+  let lib = root.join("resources/lib/load/bin");
+  let bin = root.join("resources/bin");
+  fs::create_dir_all(&lib).unwrap();
+  fs::create_dir_all(&bin).unwrap();
+  fs::write(lib.join("hash.js"), b"expected payload").unwrap();
+  symlink("../lib/load/bin/hash.js", bin.join("hash")).unwrap();
+  with_glob(root);
+
+  let staged = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(root))
+    .join("resources/bin/hash");
+  assert!(
+    staged.exists(),
+    "staged file missing at {}",
+    staged.display()
+  );
+  assert_eq!(
+    fs::read_link(&staged).unwrap(),
+    Path::new("../lib/load/bin/hash.js")
+  );
+  assert_eq!(fs::read(&staged).unwrap(), b"expected payload");
+}
+
+#[test]
+fn globbed_framework_keeps_directory_links() {
+  let tmp = tempfile::tempdir_in(".").unwrap();
+  let root = tmp.path();
+  let framework = root.join("resources/Fake.framework");
+  fs::create_dir_all(framework.join("Versions/A/Resources")).unwrap();
+  fs::write(framework.join("Versions/A/Fake"), b"executable").unwrap();
+  fs::write(framework.join("Versions/A/Resources/sample"), b"resource").unwrap();
+  symlink("A", framework.join("Versions/Current")).unwrap();
+  symlink("Versions/Current/Fake", framework.join("Fake")).unwrap();
+  symlink("Versions/Current/Resources", framework.join("Resources")).unwrap();
+  with_glob(root);
+
+  let staged = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(root))
+    .join("resources/Fake.framework");
+  let mut invalid = Vec::new();
+  for (entry, target) in [
+    ("Versions/Current", "A"),
+    ("Resources", "Versions/Current/Resources"),
+    ("Fake", "Versions/Current/Fake"),
+  ] {
+    let path = staged.join(entry);
+    println!(
+      "{entry}: present={} symlink={} directory={}",
+      path.exists(),
+      path.is_symlink(),
+      path.is_dir()
+    );
+    if fs::read_link(path).ok().as_deref() != Some(Path::new(target)) {
+      invalid.push(entry);
+    }
+  }
+  assert!(invalid.is_empty(), "incorrect link entries: {invalid:?}");
+}
+
+#[test]
+fn lone_directory_link_gets_a_parent() {
+  let tmp = tempfile::tempdir_in(".").unwrap();
+  let root = tmp.path();
+  let resources = root.join("resources");
+  fs::create_dir_all(resources.join("real")).unwrap();
+  fs::create_dir_all(resources.join("aliases")).unwrap();
+  fs::write(resources.join("real/file"), b"payload").unwrap();
+  symlink("../real", resources.join("aliases/current")).unwrap();
+  stage(root, vec![resources.to_string_lossy().into_owned()]);
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  assert_eq!(
+    fs::read_link(out.join("aliases/current")).unwrap(),
+    Path::new("../real")
+  );
+  assert_eq!(
+    fs::read(out.join("aliases/current/file")).unwrap(),
+    b"payload"
+  );
+}
+
+#[test]
+fn selected_file_is_not_discarded_when_link_cannot_be_preserved() {
+  let tmp = tempfile::tempdir_in(".").unwrap();
+  let root = tmp.path();
+  let resources = root.join("resources");
+  fs::create_dir_all(resources.join("real")).unwrap();
+  fs::create_dir_all(resources.join("aliases")).unwrap();
+  fs::write(resources.join("real/file"), b"payload").unwrap();
+  fs::write(resources.join("real/shared"), b"shared").unwrap();
+  symlink("../real", resources.join("aliases/current")).unwrap();
+  stage(
+    root,
+    vec![
+      format!("{}/aliases/*", resources.display()),
+      format!("{}/aliases/current/file", resources.display()),
+      format!("{}/aliases/current/shared", resources.display()),
+      format!("{}/real/shared", resources.display()),
+    ],
+  );
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  assert!(!out.join("aliases/current").is_symlink());
+  assert_eq!(
+    fs::read(out.join("aliases/current/file")).unwrap(),
+    b"payload"
+  );
+  assert_eq!(
+    fs::read(out.join("aliases/current/shared")).unwrap(),
+    b"shared"
+  );
+  assert_eq!(fs::read(out.join("real/shared")).unwrap(), b"shared");
+  assert!(!out.join("real/file").exists());
+}

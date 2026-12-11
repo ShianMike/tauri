@@ -1523,51 +1523,86 @@ impl Settings {
 // targets are also present at the same relative location in the staged tree.
 #[cfg(unix)]
 fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> crate::Result<()> {
-  use std::{fs, os::unix::fs::symlink, path::Component};
+  use std::{collections::HashSet, fs, os::unix::fs::symlink, path::Component};
   use tauri_utils::resources::resource_relpath;
 
-  let mut pending = Vec::new();
+  let cwd = std::env::current_dir()?.canonicalize()?;
+  let bundled_target = |source: &Path| {
+    let target = source.canonicalize().ok()?;
+    if source.is_absolute() {
+      Some(resource_relpath(&target))
+    } else {
+      Some(resource_relpath(target.strip_prefix(&cwd).ok()?))
+    }
+  };
+
+  let mut entries = Vec::new();
+  let mut directory_links = HashSet::new();
   for resource in resources.iter().include_symlink_dirs() {
     let resource = resource?;
     let source = resource.path();
-    if let Ok(link) = fs::read_link(source)
-      && !link.is_absolute()
-      && !source.components().any(|c| c == Component::ParentDir)
-    {
-      if source.is_file()
-        && let Some(parent) = path.join(resource.target()).parent()
+    let link = fs::read_link(source)
+      .ok()
+      .filter(|link| link.is_relative() && !source.components().any(|c| c == Component::ParentDir));
+    if link.is_some() && source.is_dir() {
+      directory_links.insert(resource.target().to_owned());
+    }
+    entries.push((resource, link));
+  }
+
+  // Globs can select files twice: at their real paths and through a directory
+  // alias. Only defer the alias copy when the real path is also selected.
+  let mut real_files = HashSet::new();
+  if !directory_links.is_empty() {
+    for (resource, link) in &entries {
+      if link.is_none()
+        && resource.path().is_file()
+        && bundled_target(resource.path()).as_deref() == Some(resource.target())
       {
+        real_files.insert(resource.target().to_owned());
+      }
+    }
+  }
+
+  let mut pending = Vec::new();
+  let mut deferred = Vec::new();
+  for (resource, link) in entries {
+    let source = resource.path();
+    let dest = path.join(resource.target());
+    if let Some(link) = link {
+      if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
       }
-      pending.push((resource, link));
+      let expected = bundled_target(source);
+      pending.push((resource, link, expected));
+    } else if source.is_file()
+      && resource
+        .target()
+        .ancestors()
+        .skip(1)
+        .any(|p| directory_links.contains(p))
+      && bundled_target(source).is_some_and(|p| real_files.contains(&p))
+    {
+      deferred.push(resource);
     } else if !source.is_dir() {
-      fs_utils::copy_file(source, &path.join(resource.target()))?;
+      fs_utils::copy_file(source, &dest)?;
     }
   }
 
   if pending.is_empty() {
     return Ok(());
   }
-  let cwd = std::env::current_dir()?.canonicalize()?;
-  fs::create_dir_all(path)?;
   let output = path.canonicalize()?;
+  let mut preserved_directories = HashSet::new();
 
   // A link may point through another link that has not been staged yet.
   loop {
     let mut remaining = Vec::new();
     let mut staged = false;
-    for (resource, link) in pending {
-      let source = resource.path();
+    for (resource, link, expected) in pending {
       let dest = output.join(resource.target());
       let parent = dest.parent().expect("resource destination has a parent");
-      let expected = source.canonicalize().ok().and_then(|target| {
-        if source.is_absolute() {
-          Some(resource_relpath(&target))
-        } else {
-          Some(resource_relpath(target.strip_prefix(&cwd).ok()?))
-        }
-      });
-      if let Some(expected) = expected
+      if let Some(ref expected) = expected
         && parent.canonicalize().ok().as_deref() == Some(parent)
         && link
           .components()
@@ -1581,23 +1616,39 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
           .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
       {
         symlink(link, dest)?;
+        if directory_links.contains(resource.target()) {
+          preserved_directories.insert(resource.target().to_owned());
+        }
         staged = true;
       } else {
-        remaining.push((resource, link));
+        remaining.push((resource, link, expected));
       }
     }
 
     if !staged {
-      for (resource, _) in remaining {
+      for (resource, _, _) in remaining {
         let dest = output.join(resource.target());
         if resource.path().is_file() && !dest.is_symlink() {
           fs_utils::copy_file(resource.path(), &dest)?;
         }
       }
-      return Ok(());
+      break;
     }
     pending = remaining;
   }
+
+  // When a directory could not be linked, retain the original alias files.
+  for resource in deferred {
+    if !resource
+      .target()
+      .ancestors()
+      .skip(1)
+      .any(|p| preserved_directories.contains(p))
+    {
+      fs_utils::copy_file(resource.path(), &output.join(resource.target()))?;
+    }
+  }
+  Ok(())
 }
 
 #[cfg(all(test, unix))]
