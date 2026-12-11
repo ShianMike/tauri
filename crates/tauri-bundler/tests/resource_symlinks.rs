@@ -155,3 +155,37 @@ fn selected_file_is_not_discarded_when_link_cannot_be_preserved() {
   assert_eq!(fs::read(out.join("real/shared")).unwrap(), b"shared");
   assert!(!out.join("real/file").exists());
 }
+
+#[test]
+fn preserved_directory_link_keeps_explicitly_selected_nested_file() {
+  let tmp = tempfile::tempdir_in(".").unwrap();
+  let root = tmp.path();
+  let resources = root.join("resources");
+  fs::create_dir_all(resources.join("real")).unwrap();
+  fs::create_dir_all(resources.join("nested")).unwrap();
+  fs::write(resources.join("real/marker"), b"marker").unwrap();
+  fs::write(resources.join("nested/file"), b"payload").unwrap();
+  symlink("real", resources.join("alias")).unwrap();
+  symlink("../nested", resources.join("real/inner")).unwrap();
+
+  stage(
+    root,
+    [
+      "ali*",
+      "real/marker",
+      "nested/file",
+      "alias/marker",
+      "alias/inner/file",
+    ]
+    .map(|entry| resources.join(entry).to_string_lossy().into_owned())
+    .to_vec(),
+  );
+
+  let out = root
+    .join("app/Contents/Resources")
+    .join(tauri_utils::resources::resource_relpath(&resources));
+  assert_eq!(fs::read_link(out.join("alias")).unwrap(), Path::new("real"));
+  assert_eq!(fs::read(out.join("alias/marker")).unwrap(), b"marker");
+  assert_eq!(fs::read(out.join("alias/inner/file")).unwrap(), b"payload");
+  assert_eq!(fs::read(out.join("nested/file")).unwrap(), b"payload");
+}

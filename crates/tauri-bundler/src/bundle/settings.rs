@@ -1581,9 +1581,10 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
         .ancestors()
         .skip(1)
         .any(|p| directory_links.contains(p))
-      && bundled_target(source).is_some_and(|p| real_files.contains(&p))
+      && let Some(expected) = bundled_target(source)
+      && real_files.contains(&expected)
     {
-      deferred.push(resource);
+      deferred.push((resource, expected));
     } else if !source.is_dir() {
       fs_utils::copy_file(source, &dest)?;
     }
@@ -1637,16 +1638,20 @@ fn copy_resources_with_symlinks(resources: ResourcePaths<'_>, path: &Path) -> cr
     pending = remaining;
   }
 
-  // When a directory could not be linked, retain the original alias files.
-  for resource in deferred {
-    if !resource
+  // A preserved directory link may still lead to a missing nested entry.
+  for (resource, expected) in deferred {
+    let dest = output.join(resource.target());
+    if resource
       .target()
       .ancestors()
       .skip(1)
       .any(|p| preserved_directories.contains(p))
+      && dest.is_file()
+      && dest.canonicalize().ok() == Some(output.join(expected))
     {
-      fs_utils::copy_file(resource.path(), &output.join(resource.target()))?;
+      continue;
     }
+    fs_utils::copy_file(resource.path(), &dest)?;
   }
   Ok(())
 }
